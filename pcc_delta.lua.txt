@@ -1,0 +1,1662 @@
+--==================================================
+-- INITIALIZATION
+--==================================================
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    return
+end
+
+local GUI_NAME = "PlayerCommandCenter"
+
+local function safeCoreGui()
+    local ok, cg = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    return ok and cg or nil
+end
+
+local CoreGui = safeCoreGui()
+if CoreGui then
+    local old = CoreGui:FindFirstChild(GUI_NAME)
+    if old then
+        pcall(function() old:Destroy() end)
+    end
+end
+
+--==================================================
+-- ENVIRONMENT DETECTION
+--==================================================
+local Env = {
+    HasFileApi = (type(isfile) == "function"
+        and type(readfile) == "function"
+        and type(writefile) == "function"
+        and type(makefolder) == "function"
+        and type(isfolder) == "function"),
+    HasListFiles = type(listfiles) == "function",
+    ProfileDir = "PCC_Profiles"
+}
+
+local function safeGetVim()
+    local ok, vim = pcall(function()
+        return game:GetService("VirtualInputManager")
+    end)
+    return ok and vim or nil
+end
+
+local Vim = safeGetVim()
+
+--==================================================
+-- CONFIGURATION
+--==================================================
+local DEFAULT_SETTINGS = {
+    Enabled = true,
+    ShowTeammates = true,
+    ShowEnemies = true,
+    VisibleOnly = false,
+    ShowHealth = true,
+    ShowDistance = true,
+    MaxDistance = 1500,
+    RefreshRate = 0.15,
+
+    EspEnabled = true,
+    EspBox = true,
+    EspName = true,
+    EspHealthBar = true,
+    EspDistance = true,
+    EspTracer = true,
+    EspMaxDistance = 1500,
+    EspTeamColor = true,
+
+    AimbotEnabled = false,
+    AimbotMode = "Cursor", -- "Cursor" or "Nearest"
+    AimbotFOV = 120,
+    AimbotSmoothness = 0.16,
+    AimbotJitter = 0.08,
+    AimbotDeadzone = 10,
+    AimbotTeamCheck = true,
+    AimbotVisibleOnly = true,
+    AimbotAutoFire = false,
+    AutoFireCooldown = 0.14
+}
+
+local function cloneTable(src)
+    local out = {}
+    for k, v in pairs(src) do
+        out[k] = v
+    end
+    return out
+end
+
+local Settings = cloneTable(DEFAULT_SETTINGS)
+
+--==================================================
+-- SHARED UTILITIES
+--==================================================
+local Connections = {}
+local EspObjects = {}
+local ActiveTweens = {}
+local Unloaded = false
+
+local function connect(signal, callback)
+    local conn = signal:Connect(callback)
+    table.insert(Connections, conn)
+    return conn
+end
+
+local function trackTween(tween)
+    table.insert(ActiveTweens, tween)
+    tween:Play()
+    return tween
+end
+
+local function getCamera()
+    return Workspace.CurrentCamera
+end
+
+local function getRoot(character)
+    if not character then
+        return nil
+    end
+    return character:FindFirstChild("HumanoidRootPart")
+        or character:FindFirstChild("UpperTorso")
+        or character:FindFirstChild("Torso")
+end
+
+local function getHumanoid(character)
+    if not character then
+        return nil
+    end
+    return character:FindFirstChildOfClass("Humanoid")
+end
+
+local function getTeamColor(player, fallback)
+    if player.Team and player.Team.TeamColor then
+        return player.Team.TeamColor.Color
+    end
+    return fallback
+end
+
+local function isSameTeam(player)
+    return LocalPlayer.Team ~= nil and player.Team == LocalPlayer.Team
+end
+
+local function hasLineOfSight(character)
+    local root = getRoot(character)
+    local cam = getCamera()
+    if not root or not cam then
+        return false
+    end
+
+    local origin = cam.CFrame.Position
+    local direction = root.Position - origin
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local filter = { cam }
+    if LocalPlayer.Character then
+        table.insert(filter, LocalPlayer.Character)
+    end
+    params.FilterDescendantsInstances = filter
+
+    local ok, result = pcall(function()
+        return Workspace:Raycast(origin, direction, params)
+    end)
+    if not ok or not result then
+        return false
+    end
+
+    return result.Instance:IsDescendantOf(character)
+end
+
+--==================================================
+-- PROFILE SYSTEM
+--==================================================
+local Profiles = {
+    Current = "Default",
+    Memory = {
+        Default = cloneTable(DEFAULT_SETTINGS)
+    }
+}
+
+local function ensureProfileDir()
+    if not Env.HasFileApi then
+        return false
+    end
+    local ok = pcall(function()
+        if not isfolder(Env.ProfileDir) then
+            makefolder(Env.ProfileDir)
+        end
+    end)
+    return ok
+end
+
+local function sanitizeName(name)
+    local clean = tostring(name or ""):gsub("[^%w_%-]", "")
+    if clean == "" then
+        clean = "Default"
+    end
+    return clean
+end
+
+local function isFiniteNumber(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function validateSettings(data)
+    if type(data) ~= "table" then
+        return cloneTable(DEFAULT_SETTINGS)
+    end
+    local validated = cloneTable(DEFAULT_SETTINGS)
+    for k, defaultVal in pairs(DEFAULT_SETTINGS) do
+        local v = data[k]
+        if type(v) == type(defaultVal) then
+            if type(v) == "number" then
+                if isFiniteNumber(v) then
+                    validated[k] = v
+                end
+            elseif k == "AimbotMode" then
+                if v == "Cursor" or v == "Nearest" then
+                    validated[k] = v
+                end
+            else
+                validated[k] = v
+            end
+        end
+    end
+    validated.MaxDistance = math.clamp(validated.MaxDistance, 100, 5000)
+    validated.RefreshRate = math.clamp(validated.RefreshRate, 0.05, 1)
+    validated.EspMaxDistance = math.clamp(validated.EspMaxDistance, 200, 3000)
+    validated.AimbotFOV = math.clamp(validated.AimbotFOV, 30, 400)
+    validated.AimbotSmoothness = math.clamp(validated.AimbotSmoothness, 0.04, 0.65)
+    validated.AimbotJitter = math.clamp(validated.AimbotJitter, 0, 1.5)
+    validated.AimbotDeadzone = math.clamp(validated.AimbotDeadzone, 0, 60)
+    validated.AutoFireCooldown = math.clamp(validated.AutoFireCooldown, 0.05, 1)
+    return validated
+end
+
+local function saveProfile(name)
+    local key = sanitizeName(name)
+    Profiles.Current = key
+    Profiles.Memory[key] = cloneTable(Settings)
+
+    if not ensureProfileDir() then
+        return true, "Saved in memory"
+    end
+
+    local path = Env.ProfileDir .. "/" .. key .. ".json"
+    local ok, encoded = pcall(function()
+        return HttpService:JSONEncode(Settings)
+    end)
+    if not ok then
+        return false, "Encode failed"
+    end
+
+    local wrote = pcall(function()
+        writefile(path, encoded)
+    end)
+    if not wrote then
+        return false, "Write failed"
+    end
+    return true, "Saved: " .. key
+end
+
+local function loadProfile(name)
+    local key = sanitizeName(name)
+    local loaded = nil
+
+    if Env.HasFileApi then
+        local path = Env.ProfileDir .. "/" .. key .. ".json"
+        local ok, raw = pcall(function()
+            if isfile(path) then
+                return readfile(path)
+            end
+            return nil
+        end)
+        if ok and raw then
+            local decOk, decoded = pcall(function()
+                return HttpService:JSONDecode(raw)
+            end)
+            if decOk then
+                loaded = validateSettings(decoded)
+            end
+        end
+    end
+
+    if not loaded and Profiles.Memory[key] then
+        loaded = validateSettings(Profiles.Memory[key])
+    end
+
+    if not loaded then
+        return false, "Profile not found"
+    end
+
+    Profiles.Current = key
+    Settings = loaded
+    Profiles.Memory[key] = cloneTable(Settings)
+    return true, "Loaded: " .. key
+end
+
+local function listProfileNames()
+    local names = {}
+    local seen = {}
+
+    if Env.HasFileApi and Env.HasListFiles and ensureProfileDir() then
+        local ok, files = pcall(function()
+            return listfiles(Env.ProfileDir)
+        end)
+        if ok and type(files) == "table" then
+            for _, filePath in ipairs(files) do
+                local base = tostring(filePath):match("([^/\\]+)%.json$")
+                if base and not seen[base] then
+                    seen[base] = true
+                    table.insert(names, base)
+                end
+            end
+        end
+    end
+
+    for k in pairs(Profiles.Memory) do
+        if not seen[k] then
+            seen[k] = true
+            table.insert(names, k)
+        end
+    end
+
+    table.sort(names)
+    if #names == 0 then
+        table.insert(names, "Default")
+    end
+    return names
+end
+
+--==================================================
+-- THEME & UI HELPERS
+--==================================================
+local Theme = {
+    Accent = Color3.fromRGB(235, 45, 65),
+    Bg = Color3.fromRGB(13, 14, 19),
+    Panel = Color3.fromRGB(22, 23, 30),
+    Card = Color3.fromRGB(18, 19, 25),
+    Muted = Color3.fromRGB(145, 148, 160),
+    Text = Color3.fromRGB(240, 242, 248),
+    Ok = Color3.fromRGB(100, 220, 145),
+    Warn = Color3.fromRGB(255, 200, 0),
+    Stroke = Color3.fromRGB(48, 50, 64)
+}
+
+local function create(className, props, parent)
+    local inst = Instance.new(className)
+    for k, v in pairs(props) do
+        inst[k] = v
+    end
+    inst.Parent = parent
+    return inst
+end
+
+local function addCorner(parent, radius)
+    return create("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
+end
+
+local function addStroke(parent, color, thickness, transparency)
+    return create("UIStroke", {
+        Color = color,
+        Thickness = thickness or 1,
+        Transparency = transparency or 0.25
+    }, parent)
+end
+
+--==================================================
+-- SCREEN GUI SETUP
+--==================================================
+local Gui = Instance.new("ScreenGui")
+Gui.Name = GUI_NAME
+Gui.ResetOnSpawn = false
+Gui.IgnoreGuiInset = true
+Gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local parented = false
+if CoreGui then
+    parented = pcall(function()
+        Gui.Parent = CoreGui
+    end)
+end
+if not parented or not Gui.Parent then
+    Gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+--==================================================
+-- ESP SYSTEM
+--==================================================
+local function removeEsp(player)
+    local entry = EspObjects[player]
+    if not entry then
+        return
+    end
+    pcall(function()
+        if entry.bb then entry.bb:Destroy() end
+    end)
+    pcall(function()
+        if entry.tracer then entry.tracer:Destroy() end
+    end)
+    EspObjects[player] = nil
+end
+
+local function cleanupEsp()
+    for player in pairs(EspObjects) do
+        removeEsp(player)
+    end
+end
+
+local function createEsp(player)
+    local bb = create("BillboardGui", {
+        Name = "PCC_ESP",
+        Size = UDim2.fromOffset(120, 90),
+        AlwaysOnTop = true,
+        LightInfluence = 0,
+        MaxDistance = 10000
+    }, Gui)
+
+    local box = create("Frame", {
+        Name = "Box",
+        BackgroundColor3 = Color3.fromRGB(0, 0, 0),
+        BackgroundTransparency = 0.85,
+        BorderColor3 = Theme.Accent,
+        BorderSizePixel = 1,
+        Size = UDim2.fromScale(0.5, 0.7),
+        Position = UDim2.fromScale(0.25, 0.15)
+    }, bb)
+
+    local nameLabel = create("TextLabel", {
+        Name = "Name",
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 16),
+        Position = UDim2.new(0, 0, 0, -18),
+        Text = player.DisplayName,
+        TextColor3 = Theme.Text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextStrokeTransparency = 0.5
+    }, bb)
+
+    local hpBg = create("Frame", {
+        Name = "HealthBg",
+        BackgroundColor3 = Color3.fromRGB(40, 40, 45),
+        BorderSizePixel = 0,
+        Size = UDim2.fromScale(0.08, 0.7),
+        Position = UDim2.fromScale(0.15, 0.15)
+    }, bb)
+
+    local hpFill = create("Frame", {
+        Name = "HealthFill",
+        BackgroundColor3 = Theme.Ok,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 1, 0),
+        Position = UDim2.new(0, 0, 0, 0)
+    }, hpBg)
+
+    local distLabel = create("TextLabel", {
+        Name = "Distance",
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 14),
+        Position = UDim2.new(0, 0, 1, 2),
+        Text = "",
+        TextColor3 = Theme.Muted,
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        TextStrokeTransparency = 0.5
+    }, bb)
+
+    local tracer = create("Frame", {
+        Name = "Tracer",
+        BackgroundColor3 = Theme.Accent,
+        BackgroundTransparency = 0.3,
+        BorderSizePixel = 0,
+        Size = UDim2.fromOffset(4, 4),
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Visible = false
+    }, Gui)
+
+    EspObjects[player] = {
+        bb = bb,
+        box = box,
+        name = nameLabel,
+        hpBg = hpBg,
+        hpFill = hpFill,
+        dist = distLabel,
+        tracer = tracer
+    }
+end
+
+local function isEspTarget(player)
+    if player == LocalPlayer then
+        return false
+    end
+    local sameTeam = isSameTeam(player)
+    if sameTeam and not Settings.ShowTeammates then
+        return false
+    end
+    if not sameTeam and not Settings.ShowEnemies then
+        return false
+    end
+    return true
+end
+
+local function updateEsp()
+    local cam = getCamera()
+    if not cam then
+        return
+    end
+
+    if not Settings.Enabled or not Settings.EspEnabled then
+        for _, entry in pairs(EspObjects) do
+            entry.bb.Enabled = false
+            entry.tracer.Visible = false
+        end
+        return
+    end
+
+    local camPos = cam.CFrame.Position
+    local activePlayers = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        activePlayers[player] = true
+        if not isEspTarget(player) then
+            removeEsp(player)
+        else
+            local char = player.Character
+            local root = getRoot(char)
+            local hum = getHumanoid(char)
+            if not (char and root and hum) then
+                removeEsp(player)
+            else
+                if not EspObjects[player] then
+                    createEsp(player)
+                end
+                local entry = EspObjects[player]
+                local dist = (root.Position - camPos).Magnitude
+
+                if dist > Settings.EspMaxDistance then
+                    entry.bb.Enabled = false
+                    entry.tracer.Visible = false
+                else
+                    entry.bb.Enabled = true
+                    entry.bb.Adornee = root
+                    entry.box.Visible = Settings.EspBox
+                    entry.name.Visible = Settings.EspName
+                    entry.hpBg.Visible = Settings.EspHealthBar
+                    entry.dist.Visible = Settings.EspDistance
+
+                    local col = Settings.EspTeamColor and getTeamColor(player, Theme.Accent) or Theme.Accent
+                    entry.box.BorderColor3 = col
+                    entry.tracer.BackgroundColor3 = col
+                    entry.name.TextColor3 = col
+
+                    local hp = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                    entry.hpFill.Size = UDim2.new(1, 0, hp, 0)
+                    entry.hpFill.Position = UDim2.new(0, 0, 1 - hp, 0)
+                    entry.hpFill.BackgroundColor3 = hp > 0.5 and Theme.Ok
+                        or (hp > 0.25 and Theme.Warn or Theme.Accent)
+
+                    entry.dist.Text = string.format("%dm", math.floor(dist))
+
+                    local screenPos, onScreen = cam:WorldToViewportPoint(root.Position)
+                    if onScreen and Settings.EspTracer then
+                        entry.tracer.Visible = true
+                        entry.tracer.Position = UDim2.fromOffset(screenPos.X, screenPos.Y)
+                    else
+                        entry.tracer.Visible = false
+                    end
+                end
+            end
+        end
+    end
+
+    for player in pairs(EspObjects) do
+        if not activePlayers[player] then
+            removeEsp(player)
+        end
+    end
+end
+
+--==================================================
+-- AIMBOT SYSTEM (NATURAL / NON-STICKY AUTO-LOCK)
+--==================================================
+local lastAutoFire = 0
+local rng = Random.new()
+local aimDriftPhase = 0
+local currentTargetPlayer = nil
+local targetSwitchLock = 0
+
+local function getAimTarget()
+    local cam = getCamera()
+    if not cam then
+        return nil
+    end
+
+    local origin = cam.CFrame.Position
+    local mousePos = UserInputService:GetMouseLocation()
+    local best = nil
+    local bestScore = math.huge
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            if not (Settings.AimbotTeamCheck and isSameTeam(player)) then
+                local char = player.Character
+                local root = getRoot(char)
+                local hum = getHumanoid(char)
+                if root and hum and hum.Health > 0 then
+                    local visibleOk = true
+                    if Settings.AimbotVisibleOnly then
+                        visibleOk = hasLineOfSight(char)
+                    end
+                    if visibleOk then
+                        local screenPos, onScreen = cam:WorldToViewportPoint(root.Position)
+                        if onScreen then
+                            local screenVec = Vector2.new(screenPos.X, screenPos.Y)
+                            local cursorDist = (screenVec - mousePos).Magnitude
+                            local worldDist = (root.Position - origin).Magnitude
+
+                            local score
+                            if Settings.AimbotMode == "Cursor" then
+                                score = cursorDist
+                            else
+                                score = worldDist
+                            end
+
+                            -- Slight hysteresis so it does not thrash between close targets
+                            if player == currentTargetPlayer then
+                                score = score * 0.92
+                            end
+
+                            if score < bestScore then
+                                bestScore = score
+                                best = {
+                                    root = root,
+                                    screen = screenVec,
+                                    cursorDist = cursorDist,
+                                    player = player
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if Settings.AimbotMode == "Cursor" and best and best.cursorDist > Settings.AimbotFOV then
+        return nil
+    end
+    return best
+end
+
+local function stepAimbot(dt)
+    if Unloaded or not Settings.Enabled or not Settings.AimbotEnabled then
+        currentTargetPlayer = nil
+        return
+    end
+
+    local cam = getCamera()
+    if not cam then
+        return
+    end
+
+    targetSwitchLock = math.max(0, targetSwitchLock - dt)
+    local target = getAimTarget()
+    if not target then
+        currentTargetPlayer = nil
+        return
+    end
+
+    -- Deadzone prevents micro-snap jitter when already near the target
+    if Settings.AimbotMode == "Cursor" and target.cursorDist <= Settings.AimbotDeadzone then
+        return
+    end
+
+    if target.player ~= currentTargetPlayer and targetSwitchLock <= 0 then
+        currentTargetPlayer = target.player
+        targetSwitchLock = 0.18
+    end
+
+    local camPos = cam.CFrame.Position
+    local rootPos = target.root.Position
+
+    -- Subtle organic drift & distance-scaled damping so lock feels human, not glued
+    aimDriftPhase += dt * 4.2
+    local distFactor = math.clamp(1 - ((rootPos - camPos).Magnitude / 600), 0.35, 1)
+    local jitterMag = Settings.AimbotJitter * distFactor
+    local offset = Vector3.new(
+        math.sin(aimDriftPhase * 1.13) * jitterMag,
+        math.cos(aimDriftPhase * 0.87) * jitterMag * 0.65 + rng:NextNumber(-0.02, 0.02),
+        math.sin(aimDriftPhase * 1.37) * jitterMag
+    )
+
+    local desired = CFrame.new(camPos, rootPos + offset)
+    local smooth = math.clamp(Settings.AimbotSmoothness * distFactor, 0.04, 0.65)
+    local alpha = 1 - math.exp(-smooth * dt * 18)
+
+    local currentLook = cam.CFrame.LookVector
+    local targetLook = desired.LookVector
+    local angle = math.acos(math.clamp(currentLook:Dot(targetLook), -1, 1))
+
+    -- Cap per-frame angular velocity so it never snaps instantaneously
+    local maxTurn = math.rad(14) * dt * 60
+    if angle > maxTurn and angle > 1e-4 then
+        alpha = math.min(alpha, maxTurn / angle)
+    end
+
+    local blendedLook = currentLook:Lerp(targetLook, alpha).Unit
+    cam.CFrame = CFrame.lookAt(camPos, camPos + blendedLook)
+
+    if Settings.AimbotAutoFire and Vim then
+        local now = os.clock()
+        if now - lastAutoFire >= Settings.AutoFireCooldown then
+            lastAutoFire = now
+            local pos = UserInputService:GetMouseLocation()
+            pcall(function()
+                Vim:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+                task.delay(0.025, function()
+                    if not Unloaded and Vim then
+                        pcall(function()
+                            Vim:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+                        end)
+                    end
+                end)
+            end)
+        end
+    end
+end
+
+--==================================================
+-- UI COMPONENTS (DRAMATIC CIRCLE <-> PANEL ANIMATION)
+--==================================================
+local PANEL_SIZE = UDim2.fromOffset(352, 470)
+local CIRCLE_SIZE = UDim2.fromOffset(56, 56)
+local UI_REFRESHERS = {}
+
+local function registerRefresher(fn)
+    table.insert(UI_REFRESHERS, fn)
+end
+
+local function syncAllControls()
+    for _, fn in ipairs(UI_REFRESHERS) do
+        pcall(fn)
+    end
+end
+
+local ToggleCircle = create("TextButton", {
+    Name = "ToggleCircle",
+    Size = CIRCLE_SIZE,
+    Position = UDim2.new(0.05, 0, 0.5, -28),
+    BackgroundColor3 = Theme.Panel,
+    Text = "PCC",
+    TextColor3 = Theme.Text,
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 25
+}, Gui)
+addCorner(ToggleCircle, 999)
+local circleStroke = addStroke(ToggleCircle, Theme.Accent, 2.2, 0.05)
+
+local Main = create("Frame", {
+    Name = "Main",
+    Size = PANEL_SIZE,
+    Position = UDim2.new(0.5, -176, 0.5, -235),
+    BackgroundColor3 = Theme.Bg,
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+    Visible = true,
+    ZIndex = 10
+}, Gui)
+addCorner(Main, 16)
+local mainStroke = addStroke(Main, Theme.Accent, 1.6, 0.1)
+
+local Header = create("Frame", {
+    Size = UDim2.new(1, 0, 0, 56),
+    BackgroundColor3 = Theme.Panel,
+    BorderSizePixel = 0,
+    ZIndex = 12
+}, Main)
+addCorner(Header, 16)
+
+create("TextLabel", {
+    Position = UDim2.fromOffset(14, 8),
+    Size = UDim2.new(1, -116, 0, 22),
+    BackgroundTransparency = 1,
+    Text = "PLAYER COMMAND CENTER",
+    TextColor3 = Theme.Text,
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 13
+}, Header)
+
+create("TextLabel", {
+    Position = UDim2.fromOffset(14, 30),
+    Size = UDim2.new(1, -116, 0, 16),
+    BackgroundTransparency = 1,
+    Text = "DELTA  •  ESP + AIM + PROFILES",
+    TextColor3 = Theme.Muted,
+    Font = Enum.Font.Gotham,
+    TextSize = 9,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 13
+}, Header)
+
+local MinimizeBtn = create("TextButton", {
+    Position = UDim2.new(1, -78, 0, 13),
+    Size = UDim2.fromOffset(30, 30),
+    BackgroundColor3 = Theme.Card,
+    Text = "○",
+    TextColor3 = Theme.Text,
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    BorderSizePixel = 0,
+    ZIndex = 13
+}, Header)
+addCorner(MinimizeBtn, 8)
+addStroke(MinimizeBtn, Theme.Stroke, 1, 0.3)
+
+local DestroyBtn = create("TextButton", {
+    Position = UDim2.new(1, -41, 0, 13),
+    Size = UDim2.fromOffset(30, 30),
+    BackgroundColor3 = Theme.Accent,
+    Text = "×",
+    TextColor3 = Theme.Text,
+    Font = Enum.Font.GothamBold,
+    TextSize = 18,
+    BorderSizePixel = 0,
+    ZIndex = 13
+}, Header)
+addCorner(DestroyBtn, 8)
+
+local Content = create("Frame", {
+    Position = UDim2.fromOffset(10, 64),
+    Size = UDim2.new(1, -20, 1, -74),
+    BackgroundTransparency = 1,
+    ZIndex = 11
+}, Main)
+
+local StatusLabel = create("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 20),
+    BackgroundTransparency = 1,
+    Text = "●  SYSTEM ONLINE",
+    TextColor3 = Theme.Ok,
+    Font = Enum.Font.GothamBold,
+    TextSize = 10,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 12
+}, Content)
+
+local TabBar = create("Frame", {
+    Position = UDim2.fromOffset(0, 24),
+    Size = UDim2.new(1, 0, 0, 30),
+    BackgroundTransparency = 1,
+    ZIndex = 12
+}, Content)
+
+create("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal,
+    HorizontalAlignment = Enum.HorizontalAlignment.Center,
+    Padding = UDim.new(0, 6)
+}, TabBar)
+
+local Pages = {}
+local TabButtons = {}
+
+local function createPage(name)
+    local page = create("ScrollingFrame", {
+        Name = name .. "Page",
+        Position = UDim2.fromOffset(0, 60),
+        Size = UDim2.new(1, 0, 1, -60),
+        BackgroundColor3 = Theme.Panel,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 3,
+        ScrollBarImageColor3 = Theme.Accent,
+        CanvasSize = UDim2.new(),
+        Visible = false,
+        ZIndex = 12
+    }, Content)
+    addCorner(page, 10)
+    Pages[name] = page
+    return page
+end
+
+local PlayersPage = createPage("players")
+local SettingsPage = createPage("settings")
+local AimbotPage = createPage("aimbot")
+local ProfilesPage = createPage("profiles")
+
+local function selectTab(name)
+    for key, page in pairs(Pages) do
+        page.Visible = (key == name)
+    end
+    for key, btn in pairs(TabButtons) do
+        local active = (key == name)
+        btn.BackgroundColor3 = active and Theme.Accent or Theme.Panel
+        btn.TextColor3 = Theme.Text
+    end
+end
+
+local function makeTabButton(key, label)
+    local btn = create("TextButton", {
+        Size = UDim2.new(0.235, 0, 1, 0),
+        BackgroundColor3 = Theme.Panel,
+        Text = label,
+        TextColor3 = Theme.Text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 9,
+        BorderSizePixel = 0,
+        ZIndex = 13
+    }, TabBar)
+    addCorner(btn, 7)
+    TabButtons[key] = btn
+    connect(btn.MouseButton1Click, function()
+        selectTab(key)
+    end)
+end
+
+makeTabButton("players", "PLAYERS")
+makeTabButton("settings", "ESP / CFG")
+makeTabButton("aimbot", "AIMBOT")
+makeTabButton("profiles", "PROFILES")
+
+local function makeToggle(parent, text, key, y, onChange)
+    local btn = create("TextButton", {
+        Position = UDim2.fromOffset(8, y),
+        Size = UDim2.new(1, -16, 0, 38),
+        BackgroundColor3 = Theme.Card,
+        Text = "",
+        BorderSizePixel = 0,
+        ZIndex = 13
+    }, parent)
+    addCorner(btn, 7)
+
+    create("TextLabel", {
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(1, -74, 1, 0),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = Theme.Text,
+        Font = Enum.Font.Gotham,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 14
+    }, btn)
+
+    local stateLabel = create("TextLabel", {
+        Position = UDim2.new(1, -62, 0, 0),
+        Size = UDim2.fromOffset(54, 38),
+        BackgroundTransparency = 1,
+        Text = "",
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        ZIndex = 14
+    }, btn)
+
+    local function refresh()
+        local on = Settings[key] == true
+        stateLabel.Text = on and "ON" or "OFF"
+        stateLabel.TextColor3 = on and Theme.Ok or Theme.Muted
+    end
+
+    registerRefresher(refresh)
+    refresh()
+
+    connect(btn.MouseButton1Click, function()
+        Settings[key] = not Settings[key]
+        refresh()
+        if onChange then
+            onChange()
+        end
+    end)
+end
+
+local function makeSlider(parent, text, key, minVal, maxVal, y, formatter)
+    local frame = create("Frame", {
+        Position = UDim2.fromOffset(8, y),
+        Size = UDim2.new(1, -16, 0, 48),
+        BackgroundColor3 = Theme.Card,
+        BorderSizePixel = 0,
+        ZIndex = 13
+    }, parent)
+    addCorner(frame, 7)
+
+    create("TextLabel", {
+        Position = UDim2.fromOffset(10, 5),
+        Size = UDim2.new(1, -84, 0, 16),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = Theme.Text,
+        Font = Enum.Font.Gotham,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 14
+    }, frame)
+
+    local valLabel = create("TextLabel", {
+        Position = UDim2.new(1, -74, 0, 5),
+        Size = UDim2.fromOffset(64, 16),
+        BackgroundTransparency = 1,
+        Text = "",
+        TextColor3 = Theme.Accent,
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        ZIndex = 14
+    }, frame)
+
+    local track = create("Frame", {
+        Position = UDim2.fromOffset(10, 29),
+        Size = UDim2.new(1, -20, 0, 8),
+        BackgroundColor3 = Theme.Panel,
+        BorderSizePixel = 0,
+        ZIndex = 14
+    }, frame)
+    addCorner(track, 4)
+
+    local fill = create("Frame", {
+        Size = UDim2.fromScale(0, 1),
+        BackgroundColor3 = Theme.Accent,
+        BorderSizePixel = 0,
+        ZIndex = 15
+    }, track)
+    addCorner(fill, 4)
+
+    local function refresh()
+        local val = math.clamp(Settings[key], minVal, maxVal)
+        local alpha = (val - minVal) / math.max(maxVal - minVal, 1e-6)
+        fill.Size = UDim2.fromScale(alpha, 1)
+        valLabel.Text = formatter and formatter(val) or tostring(math.floor(val))
+    end
+
+    registerRefresher(refresh)
+    refresh()
+
+    local dragging = false
+    local function applyInput(input)
+        local absX = track.AbsolutePosition.X
+        local absW = math.max(track.AbsoluteSize.X, 1)
+        local alpha = math.clamp((input.Position.X - absX) / absW, 0, 1)
+        Settings[key] = minVal + alpha * (maxVal - minVal)
+        refresh()
+    end
+
+    connect(track.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            applyInput(input)
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            applyInput(input)
+        end
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+end
+
+local function makeCycle(parent, text, key, options, y)
+    local frame = create("Frame", {
+        Position = UDim2.fromOffset(8, y),
+        Size = UDim2.new(1, -16, 0, 38),
+        BackgroundColor3 = Theme.Card,
+        BorderSizePixel = 0,
+        ZIndex = 13
+    }, parent)
+    addCorner(frame, 7)
+
+    create("TextLabel", {
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(1, -112, 1, 0),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = Theme.Text,
+        Font = Enum.Font.Gotham,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 14
+    }, frame)
+
+    local btn = create("TextButton", {
+        Position = UDim2.new(1, -102, 0, 5),
+        Size = UDim2.fromOffset(92, 28),
+        BackgroundColor3 = Theme.Panel,
+        Text = tostring(Settings[key]),
+        TextColor3 = Theme.Accent,
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        BorderSizePixel = 0,
+        ZIndex = 14
+    }, frame)
+    addCorner(btn, 6)
+
+    local function refresh()
+        btn.Text = tostring(Settings[key])
+    end
+    registerRefresher(refresh)
+
+    connect(btn.MouseButton1Click, function()
+        local idx = 1
+        for i, opt in ipairs(options) do
+            if opt == Settings[key] then
+                idx = i
+                break
+            end
+        end
+        Settings[key] = options[(idx % #options) + 1]
+        refresh()
+    end)
+end
+
+-- Players page
+local playerRows = {}
+local function clearPlayerRows()
+    for _, row in ipairs(playerRows) do
+        pcall(function() row:Destroy() end)
+    end
+    table.clear(playerRows)
+end
+
+local function isPlayerAllowed(player)
+    if player == LocalPlayer then
+        return false
+    end
+    local sameTeam = isSameTeam(player)
+    if sameTeam and not Settings.ShowTeammates then
+        return false
+    end
+    if not sameTeam and not Settings.ShowEnemies then
+        return false
+    end
+
+    local char = player.Character
+    local root = getRoot(char)
+    local myRoot = getRoot(LocalPlayer.Character)
+    if not root or not myRoot then
+        return false
+    end
+
+    local dist = (root.Position - myRoot.Position).Magnitude
+    if dist > Settings.MaxDistance then
+        return false
+    end
+    if Settings.VisibleOnly and not hasLineOfSight(char) then
+        return false
+    end
+    return true
+end
+
+local function updatePlayerList()
+    clearPlayerRows()
+    local myRoot = getRoot(LocalPlayer.Character)
+    if not myRoot then
+        StatusLabel.Text = "●  WAITING FOR CHARACTER"
+        StatusLabel.TextColor3 = Theme.Warn
+        return
+    end
+
+    local entries = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if isPlayerAllowed(player) then
+            local char = player.Character
+            local root = getRoot(char)
+            local hum = getHumanoid(char)
+            if root and hum then
+                table.insert(entries, {
+                    player = player,
+                    distance = (root.Position - myRoot.Position).Magnitude,
+                    health = hum.Health,
+                    maxHealth = hum.MaxHealth
+                })
+            end
+        end
+    end
+
+    table.sort(entries, function(a, b)
+        return a.distance < b.distance
+    end)
+
+    for i, item in ipairs(entries) do
+        local p = item.player
+        local teamName = p.Team and p.Team.Name or "NO TEAM"
+        local row = create("Frame", {
+            Position = UDim2.fromOffset(7, 7 + (i - 1) * 54),
+            Size = UDim2.new(1, -14, 0, 48),
+            BackgroundColor3 = Theme.Card,
+            BorderSizePixel = 0,
+            ZIndex = 13
+        }, PlayersPage)
+        addCorner(row, 7)
+
+        create("TextLabel", {
+            Position = UDim2.fromOffset(10, 5),
+            Size = UDim2.new(1, -20, 0, 18),
+            BackgroundTransparency = 1,
+            Text = p.DisplayName,
+            TextColor3 = Theme.Text,
+            Font = Enum.Font.GothamBold,
+            TextSize = 12,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ZIndex = 14
+        }, row)
+
+        local detail = p.Name
+        if Settings.ShowHealth then
+            detail = detail .. string.format("  |  HP %d/%d", math.floor(item.health), math.floor(item.maxHealth))
+        end
+        if Settings.ShowDistance then
+            detail = detail .. string.format("  |  %dm", math.floor(item.distance))
+        end
+        detail = detail .. "  •  " .. teamName
+
+        create("TextLabel", {
+            Position = UDim2.fromOffset(10, 25),
+            Size = UDim2.new(1, -20, 0, 16),
+            BackgroundTransparency = 1,
+            Text = detail,
+            TextColor3 = Theme.Muted,
+            Font = Enum.Font.Gotham,
+            TextSize = 9,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ZIndex = 14
+        }, row)
+
+        table.insert(playerRows, row)
+    end
+
+    PlayersPage.CanvasSize = UDim2.fromOffset(0, math.max(0, #entries * 54 + 12))
+    StatusLabel.Text = string.format("●  %d PLAYERS DISPLAYED", #entries)
+    StatusLabel.TextColor3 = Theme.Ok
+end
+
+-- Settings page
+makeToggle(SettingsPage, "Master enabled", "Enabled", 8, updateEsp)
+makeToggle(SettingsPage, "Show teammates", "ShowTeammates", 52, updatePlayerList)
+makeToggle(SettingsPage, "Show enemies", "ShowEnemies", 96, updatePlayerList)
+makeToggle(SettingsPage, "Visible targets only", "VisibleOnly", 140, updatePlayerList)
+makeToggle(SettingsPage, "Show health values", "ShowHealth", 184, updatePlayerList)
+makeToggle(SettingsPage, "Show distance", "ShowDistance", 228, updatePlayerList)
+
+create("TextLabel", {
+    Position = UDim2.fromOffset(10, 276),
+    Size = UDim2.new(1, -20, 0, 20),
+    BackgroundTransparency = 1,
+    Text = "ESP OPTIONS",
+    TextColor3 = Theme.Accent,
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 13
+}, SettingsPage)
+
+makeToggle(SettingsPage, "ESP enabled", "EspEnabled", 300, updateEsp)
+makeToggle(SettingsPage, "ESP box", "EspBox", 344, updateEsp)
+makeToggle(SettingsPage, "ESP name", "EspName", 388, updateEsp)
+makeToggle(SettingsPage, "ESP health bar", "EspHealthBar", 432, updateEsp)
+makeToggle(SettingsPage, "ESP distance", "EspDistance", 476, updateEsp)
+makeToggle(SettingsPage, "ESP tracer dot", "EspTracer", 520, updateEsp)
+makeToggle(SettingsPage, "ESP team color", "EspTeamColor", 564, updateEsp)
+makeSlider(SettingsPage, "ESP max distance", "EspMaxDistance", 200, 3000, 610, function(v)
+    return math.floor(v) .. "m"
+end)
+SettingsPage.CanvasSize = UDim2.fromOffset(0, 672)
+
+-- Aimbot page
+makeToggle(AimbotPage, "Aimbot auto-lock enabled", "AimbotEnabled", 8)
+makeCycle(AimbotPage, "Target mode", "AimbotMode", { "Cursor", "Nearest" }, 52)
+makeSlider(AimbotPage, "FOV radius", "AimbotFOV", 30, 400, 98, function(v)
+    return math.floor(v) .. "px"
+end)
+makeSlider(AimbotPage, "Smoothness", "AimbotSmoothness", 0.04, 0.65, 152, function(v)
+    return string.format("%.2f", v)
+end)
+makeSlider(AimbotPage, "Natural drift", "AimbotJitter", 0, 1.5, 206, function(v)
+    return string.format("%.2f", v)
+end)
+makeSlider(AimbotPage, "Deadzone", "AimbotDeadzone", 0, 60, 260, function(v)
+    return math.floor(v) .. "px"
+end)
+makeToggle(AimbotPage, "Team check", "AimbotTeamCheck", 314)
+makeToggle(AimbotPage, "Visible only", "AimbotVisibleOnly", 358)
+makeToggle(AimbotPage, "Auto fire (best-effort)", "AimbotAutoFire", 402)
+AimbotPage.CanvasSize = UDim2.fromOffset(0, 456)
+
+-- Profiles page
+local profileInput = create("TextBox", {
+    Position = UDim2.fromOffset(8, 10),
+    Size = UDim2.new(1, -16, 0, 34),
+    BackgroundColor3 = Theme.Card,
+    Text = Profiles.Current,
+    PlaceholderText = "Profile name",
+    TextColor3 = Theme.Text,
+    PlaceholderColor3 = Theme.Muted,
+    Font = Enum.Font.Gotham,
+    TextSize = 11,
+    ClearTextOnFocus = false,
+    BorderSizePixel = 0,
+    ZIndex = 13
+}, ProfilesPage)
+addCorner(profileInput, 7)
+
+local profileStatus = create("TextLabel", {
+    Position = UDim2.fromOffset(8, 134),
+    Size = UDim2.new(1, -16, 0, 22),
+    BackgroundTransparency = 1,
+    Text = Env.HasFileApi and "Storage: Delta file API" or "Storage: Runtime memory only",
+    TextColor3 = Theme.Muted,
+    Font = Enum.Font.Gotham,
+    TextSize = 10,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 13
+}, ProfilesPage)
+
+local profileListFrame = create("Frame", {
+    Position = UDim2.fromOffset(8, 162),
+    Size = UDim2.new(1, -16, 0, 180),
+    BackgroundColor3 = Theme.Card,
+    BorderSizePixel = 0,
+    ZIndex = 13
+}, ProfilesPage)
+addCorner(profileListFrame, 7)
+
+local function refreshProfileList()
+    for _, child in ipairs(profileListFrame:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+    local names = listProfileNames()
+    for i, name in ipairs(names) do
+        local row = create("TextButton", {
+            Position = UDim2.fromOffset(6, 6 + (i - 1) * 32),
+            Size = UDim2.new(1, -12, 0, 28),
+            BackgroundColor3 = (name == Profiles.Current) and Theme.Accent or Theme.Panel,
+            Text = name,
+            TextColor3 = Theme.Text,
+            Font = Enum.Font.GothamBold,
+            TextSize = 10,
+            BorderSizePixel = 0,
+            ZIndex = 14
+        }, profileListFrame)
+        addCorner(row, 6)
+        connect(row.MouseButton1Click, function()
+            profileInput.Text = name
+            local ok, msg = loadProfile(name)
+            profileStatus.Text = msg
+            profileStatus.TextColor3 = ok and Theme.Ok or Theme.Warn
+            syncAllControls()
+            refreshProfileList()
+            updateEsp()
+            updatePlayerList()
+        end)
+    end
+end
+
+local function makeActionBtn(text, x, y, w, cb)
+    local b = create("TextButton", {
+        Position = UDim2.fromOffset(x, y),
+        Size = UDim2.fromOffset(w, 32),
+        BackgroundColor3 = Theme.Card,
+        Text = text,
+        TextColor3 = Theme.Text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 10,
+        BorderSizePixel = 0,
+        ZIndex = 13
+    }, ProfilesPage)
+    addCorner(b, 7)
+    connect(b.MouseButton1Click, cb)
+    return b
+end
+
+makeActionBtn("SAVE", 8, 52, 100, function()
+    local ok, msg = saveProfile(profileInput.Text)
+    profileStatus.Text = msg
+    profileStatus.TextColor3 = ok and Theme.Ok or Theme.Warn
+    refreshProfileList()
+end)
+
+makeActionBtn("LOAD", 114, 52, 100, function()
+    local ok, msg = loadProfile(profileInput.Text)
+    profileStatus.Text = msg
+    profileStatus.TextColor3 = ok and Theme.Ok or Theme.Warn
+    syncAllControls()
+    refreshProfileList()
+    updateEsp()
+    updatePlayerList()
+end)
+
+makeActionBtn("RESET DEFAULTS", 8, 92, 206, function()
+    Settings = cloneTable(DEFAULT_SETTINGS)
+    profileStatus.Text = "Defaults restored"
+    profileStatus.TextColor3 = Theme.Ok
+    syncAllControls()
+    updateEsp()
+    updatePlayerList()
+end)
+
+ProfilesPage.CanvasSize = UDim2.fromOffset(0, 360)
+refreshProfileList()
+
+local FovRing = create("Frame", {
+    Name = "FovRing",
+    BackgroundTransparency = 1,
+    BorderColor3 = Theme.Accent,
+    BorderSizePixel = 2,
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Size = UDim2.fromOffset(Settings.AimbotFOV * 2, Settings.AimbotFOV * 2),
+    Visible = false,
+    ZIndex = 5
+}, Gui)
+addCorner(FovRing, 9999)
+
+-- Dramatic circle <-> panel animation
+local isOpen = true
+local isAnimating = false
+local animToken = 0
+
+local function setPanelToCircle()
+    if isAnimating or not isOpen then
+        return
+    end
+    isAnimating = true
+    isOpen = false
+    animToken += 1
+    local token = animToken
+
+    local centerPos = UDim2.new(
+        Main.Position.X.Scale,
+        Main.Position.X.Offset + Main.AbsoluteSize.X * 0.5 - 28,
+        Main.Position.Y.Scale,
+        Main.Position.Y.Offset + Main.AbsoluteSize.Y * 0.5 - 28
+    )
+    ToggleCircle.Position = centerPos
+    ToggleCircle.Size = UDim2.fromOffset(10, 10)
+    ToggleCircle.Visible = false
+
+    trackTween(TweenService:Create(
+        mainStroke,
+        TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Thickness = 4, Transparency = 0 }
+    ))
+
+    local collapse = trackTween(TweenService:Create(
+        Main,
+        TweenInfo.new(0.38, Enum.EasingStyle.Back, Enum.EasingDirection.In),
+        {
+            Size = CIRCLE_SIZE,
+            Position = centerPos
+        }
+    ))
+
+    collapse.Completed:Once(function()
+        if token ~= animToken or Unloaded then
+            return
+        end
+        Main.Visible = false
+        mainStroke.Thickness = 1.6
+        mainStroke.Transparency = 0.1
+        ToggleCircle.Visible = true
+
+        local pop = trackTween(TweenService:Create(
+            ToggleCircle,
+            TweenInfo.new(0.28, Enum.EasingStyle.Elastic, Enum.EasingDirection.Out),
+            { Size = CIRCLE_SIZE }
+        ))
+        pop.Completed:Once(function()
+            if token == animToken then
+                isAnimating = false
+            end
+        end)
+    end)
+end
+
+local function setCircleToPanel()
+    if isAnimating or isOpen then
+        return
+    end
+    isAnimating = true
+    animToken += 1
+    local token = animToken
+
+    local targetPos = UDim2.new(0.5, -176, 0.5, -235)
+    local startPos = ToggleCircle.Position
+
+    local pulse = trackTween(TweenService:Create(
+        ToggleCircle,
+        TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = UDim2.fromOffset(72, 72) }
+    ))
+    circleStroke.Thickness = 3.5
+
+    pulse.Completed:Once(function()
+        if token ~= animToken or Unloaded then
+            return
+        end
+        ToggleCircle.Visible = false
+        ToggleCircle.Size = CIRCLE_SIZE
+        circleStroke.Thickness = 2.2
+
+        Main.Position = startPos
+        Main.Size = CIRCLE_SIZE
+        Main.Visible = true
+        mainStroke.Thickness = 4
+
+        local expand = trackTween(TweenService:Create(
+            Main,
+            TweenInfo.new(0.46, Enum.EasingStyle.Elastic, Enum.EasingDirection.Out),
+            {
+                Size = PANEL_SIZE,
+                Position = targetPos
+            }
+        ))
+        trackTween(TweenService:Create(
+            mainStroke,
+            TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+            { Thickness = 1.6, Transparency = 0.1 }
+        ))
+
+        expand.Completed:Once(function()
+            if token == animToken then
+                isOpen = true
+                isAnimating = false
+            end
+        end)
+    end)
+end
+
+--==================================================
+-- CLEANUP
+--==================================================
+local function cleanup()
+    if Unloaded then
+        return
+    end
+    Unloaded = true
+    animToken += 1
+
+    for _, tw in ipairs(ActiveTweens) do
+        pcall(function() tw:Cancel() end)
+    end
+    table.clear(ActiveTweens)
+
+    for _, conn in ipairs(Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(Connections)
+
+    cleanupEsp()
+    pcall(function() Gui:Destroy() end)
+end
+
+connect(MinimizeBtn.MouseButton1Click, setPanelToCircle)
+connect(ToggleCircle.MouseButton1Click, setCircleToPanel)
+connect(DestroyBtn.MouseButton1Click, cleanup)
+
+--==================================================
+-- DRAGGING (HEADER + CIRCLE)
+--==================================================
+local function makeDraggable(handle, target)
+    local dragging = false
+    local dragStart, startPos
+
+    connect(handle.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+        end
+    end)
+
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            target.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+
+    connect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+end
+
+makeDraggable(Header, Main)
+makeDraggable(ToggleCircle, ToggleCircle)
+
+--==================================================
+-- EVENT CONNECTIONS & MAIN LOOP
+--==================================================
+connect(Players.PlayerRemoving, function(player)
+    removeEsp(player)
+end)
+
+local listElapsed = 0
+local espElapsed = 0
+
+connect(RunService.Heartbeat, function(dt)
+    if Unloaded then
+        return
+    end
+
+    local showFov = Settings.Enabled and Settings.AimbotEnabled and Settings.AimbotMode == "Cursor"
+    FovRing.Visible = showFov
+    if showFov then
+        local mousePos = UserInputService:GetMouseLocation()
+        FovRing.Position = UDim2.fromOffset(mousePos.X, mousePos.Y)
+        FovRing.Size = UDim2.fromOffset(Settings.AimbotFOV * 2, Settings.AimbotFOV * 2)
+    end
+
+    if Settings.Enabled and Settings.AimbotEnabled then
+        stepAimbot(dt)
+    end
+
+    listElapsed += dt
+    if listElapsed >= Settings.RefreshRate then
+        listElapsed = 0
+        if PlayersPage.Visible then
+            updatePlayerList()
+        end
+    end
+
+    espElapsed += dt
+    if espElapsed >= 0.1 then
+        espElapsed = 0
+        updateEsp()
+    end
+end)
+
+selectTab("players")
+updatePlayerList()
+updateEsp()
+print("[Player Command Center] Loaded.")
